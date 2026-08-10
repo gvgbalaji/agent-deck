@@ -1,0 +1,171 @@
+"use strict";
+
+const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { readState, writeState } = require("./store");
+const { TerminalManager } = require("./terminal-manager");
+
+let mainWindow;
+let state;
+let terminals;
+const defaultRepoRoot = path.resolve(__dirname, "../..");
+
+function statePath() {
+  return path.join(app.getPath("userData"), "agent-deck.json");
+}
+
+function persist() {
+  writeState(statePath(), state);
+}
+
+function send(channel, payload) {
+  if (!mainWindow?.isDestroyed()) mainWindow.webContents.send(channel, payload);
+}
+
+function repoName(repoPath) {
+  return path.basename(repoPath);
+}
+
+function discoverRepos(root) {
+  try {
+    return fs.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".git")
+      .map((entry) => path.join(root, entry.name))
+      .filter((candidate) => fs.existsSync(path.join(candidate, ".git")))
+      .map((repoPath) => ({ id: repoPath, name: repoName(repoPath), path: repoPath }));
+  } catch {
+    return [];
+  }
+}
+
+function refreshRepos(extraRoots = []) {
+  const roots = [...new Set([defaultRepoRoot, ...state.repoRoots, ...extraRoots])];
+  state.repoRoots = roots.filter((root) => fs.existsSync(root));
+  const repos = new Map();
+  for (const root of state.repoRoots) {
+    for (const repo of discoverRepos(root)) repos.set(repo.path, repo);
+    if (fs.existsSync(path.join(root, ".git"))) repos.set(root, { id: root, name: repoName(root), path: root });
+  }
+  state.repos = [...repos.values()].sort((a, b) => a.name.localeCompare(b.name));
+  persist();
+  return state.repos;
+}
+
+function sessionFor(id) {
+  return state.sessions.find((session) => session.id === id);
+}
+
+function publicState() {
+  return { repos: state.repos, sessions: state.sessions, workspaces: state.workspaces };
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1540,
+    height: 980,
+    minWidth: 980,
+    minHeight: 680,
+    backgroundColor: "#090b10",
+    titleBarStyle: "hiddenInset",
+    webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
+  });
+  mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
+}
+
+app.whenReady().then(() => {
+  state = readState(statePath());
+  // A terminal is a child of this Electron process. It cannot survive an app
+  // restart, so never present restored sessions as usable "live" terminals.
+  for (const session of state.sessions) {
+    if (session.status === "running") {
+      session.status = "stopped";
+      session.lastExit = { code: null, signal: null, at: Date.now(), reason: "Agent Deck restarted" };
+    }
+  }
+  persist();
+  refreshRepos();
+  terminals = new TerminalManager(
+    (sessionId, data) => send("terminal:data", { sessionId, data }),
+    (sessionId, code, signal) => {
+      const session = sessionFor(sessionId);
+      if (session) {
+        session.status = "stopped";
+        session.lastExit = { code, signal, at: Date.now() };
+        persist();
+      }
+      send("terminal:exit", { sessionId, code, signal });
+    },
+  );
+  createWindow();
+});
+
+app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
+app.on("before-quit", () => terminals?.stopAll());
+app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+
+ipcMain.handle("deck:bootstrap", () => publicState());
+ipcMain.handle("deck:scan-repos", () => ({ repos: refreshRepos() }));
+ipcMain.handle("deck:pick-repos", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, { title: "Choose repositories or a folder containing repositories", properties: ["openDirectory", "multiSelections"] });
+  if (result.canceled) return { repos: state.repos };
+  return { repos: refreshRepos(result.filePaths) };
+});
+ipcMain.handle("deck:create-sessions", (_event, input) => {
+  const repoPaths = Array.isArray(input.repoPaths) ? input.repoPaths : [];
+  const agent = ["codex", "claude", "shell"].includes(input.agent) ? input.agent : "codex";
+  const created = repoPaths.filter((repoPath) => fs.existsSync(repoPath)).map((repoPath) => {
+    const session = {
+      id: crypto.randomUUID(), repoPath, agent, command: input.command?.trim() || "",
+      name: repoPaths.length === 1 && input.name?.trim() ? input.name.trim() : `${repoName(repoPath)} · ${agent}`,
+      status: "stopped", createdAt: Date.now(), archived: false,
+    };
+    state.sessions.push(session);
+    send("terminal:data", { sessionId: session.id, data: `\r\n\x1b[38;5;75m[Starting ${agent} in ${repoPath}]\x1b[0m\r\n` });
+    return terminals.start(session);
+  });
+  for (const session of created) Object.assign(sessionFor(session.id), session);
+  persist();
+  return { state: publicState(), created: created.map((session) => session.id) };
+});
+ipcMain.handle("deck:start-session", (_event, id) => {
+  const session = sessionFor(id);
+  if (!session) return publicState();
+  send("terminal:data", { sessionId: id, data: `\r\n\x1b[38;5;75m[Starting ${session.agent} in ${session.repoPath}]\x1b[0m\r\n` });
+  Object.assign(session, terminals.start(session));
+  persist();
+  return publicState();
+});
+ipcMain.handle("deck:stop-session", (_event, id) => { terminals.stop(id); return publicState(); });
+ipcMain.handle("deck:rename-session", (_event, { id, name }) => {
+  const session = sessionFor(id);
+  if (session && typeof name === "string" && name.trim()) { session.name = name.trim(); persist(); }
+  return publicState();
+});
+ipcMain.handle("deck:archive-session", (_event, id) => {
+  terminals.stop(id);
+  const session = sessionFor(id);
+  if (session) { session.archived = true; persist(); }
+  return publicState();
+});
+ipcMain.handle("deck:send-input", (_event, { sessionIds, data }) => {
+  const targets = Array.isArray(sessionIds) ? sessionIds : [];
+  const written = targets.filter((id) => terminals.input(id, data));
+  const unavailable = targets.filter((id) => !written.includes(id));
+  return { written, unavailable };
+});
+ipcMain.handle("deck:save-workspace", (_event, { name, sessionIds }) => {
+  const validIds = (Array.isArray(sessionIds) ? sessionIds : []).filter((id) => sessionFor(id) && !sessionFor(id).archived);
+  if (!name?.trim() || validIds.length === 0) return publicState();
+  const existing = state.workspaces.find((workspace) => workspace.name.toLowerCase() === name.trim().toLowerCase());
+  if (existing) { existing.sessionIds = validIds; existing.updatedAt = Date.now(); }
+  else state.workspaces.push({ id: crypto.randomUUID(), name: name.trim(), sessionIds: validIds, createdAt: Date.now() });
+  persist();
+  return publicState();
+});
+ipcMain.handle("deck:open-workspace", (_event, id) => {
+  const workspace = state.workspaces.find((item) => item.id === id);
+  return { state: publicState(), sessionIds: workspace?.sessionIds || [] };
+});
+ipcMain.handle("deck:delete-workspace", (_event, id) => { state.workspaces = state.workspaces.filter((workspace) => workspace.id !== id); persist(); return publicState(); });
