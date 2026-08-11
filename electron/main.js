@@ -4,7 +4,7 @@ const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { readState, writeState } = require("./store");
+const { readState, writeState, upsertWorkspace } = require("./store");
 const { TerminalManager } = require("./terminal-manager");
 
 let mainWindow;
@@ -61,6 +61,38 @@ function publicState() {
   return { repos: state.repos, sessions: state.sessions, workspaces: state.workspaces };
 }
 
+function launchSpecFor(session) {
+  return {
+    sessionId: session.id,
+    repoPath: session.repoPath,
+    agent: session.agent,
+    command: session.command || "",
+    name: session.name,
+  };
+}
+
+function startStoredSession(session) {
+  send("terminal:data", { sessionId: session.id, data: `\r\n\x1b[38;5;75m[Starting ${session.agent} in ${session.repoPath}]\x1b[0m\r\n` });
+  Object.assign(session, terminals.start(session));
+  return session;
+}
+
+function createSessionFromSpec(spec) {
+  const agent = ["codex", "claude", "shell"].includes(spec.agent) ? spec.agent : "codex";
+  const session = {
+    id: crypto.randomUUID(),
+    repoPath: spec.repoPath,
+    agent,
+    command: typeof spec.command === "string" ? spec.command : "",
+    name: typeof spec.name === "string" && spec.name.trim() ? spec.name.trim() : `${repoName(spec.repoPath)} · ${agent}`,
+    status: "stopped",
+    createdAt: Date.now(),
+    archived: false,
+  };
+  state.sessions.push(session);
+  return startStoredSession(session);
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1540,
@@ -114,26 +146,47 @@ ipcMain.handle("deck:pick-repos", async () => {
 });
 ipcMain.handle("deck:create-sessions", (_event, input) => {
   const repoPaths = Array.isArray(input.repoPaths) ? input.repoPaths : [];
+  const validRepoPaths = repoPaths.filter((repoPath) => fs.existsSync(repoPath));
   const agent = ["codex", "claude", "shell"].includes(input.agent) ? input.agent : "codex";
-  const created = repoPaths.filter((repoPath) => fs.existsSync(repoPath)).map((repoPath) => {
+  const requestedName = typeof input.name === "string" ? input.name.trim() : "";
+  const hasMultipleSessions = validRepoPaths.length > 1;
+  const created = validRepoPaths.map((repoPath) => {
     const session = {
       id: crypto.randomUUID(), repoPath, agent, command: input.command?.trim() || "",
-      name: repoPaths.length === 1 && input.name?.trim() ? input.name.trim() : `${repoName(repoPath)} · ${agent}`,
+      name: requestedName
+        ? hasMultipleSessions ? `${requestedName} · ${repoName(repoPath)}` : requestedName
+        : `${repoName(repoPath)} · ${agent}`,
       status: "stopped", createdAt: Date.now(), archived: false,
     };
     state.sessions.push(session);
-    send("terminal:data", { sessionId: session.id, data: `\r\n\x1b[38;5;75m[Starting ${agent} in ${repoPath}]\x1b[0m\r\n` });
-    return terminals.start(session);
+    return startStoredSession(session);
   });
-  for (const session of created) Object.assign(sessionFor(session.id), session);
+  const savedWorkspace = requestedName && created.length
+    ? upsertWorkspace(state.workspaces, {
+      id: crypto.randomUUID(),
+      name: requestedName,
+      sessionIds: created.map((session) => session.id),
+      launchSpecs: created.map(launchSpecFor),
+      kind: "launch-group",
+    })
+    : null;
+  if (savedWorkspace) {
+    for (const session of created) {
+      const stored = sessionFor(session.id);
+      stored.launchGroupId = savedWorkspace.id;
+      stored.launchGroupName = savedWorkspace.name;
+    }
+  }
   persist();
-  return { state: publicState(), created: created.map((session) => session.id) };
+  return {
+    state: publicState(), created: created.map((session) => session.id),
+    savedWorkspace: savedWorkspace ? { id: savedWorkspace.id, name: savedWorkspace.name } : null,
+  };
 });
 ipcMain.handle("deck:start-session", (_event, id) => {
   const session = sessionFor(id);
   if (!session) return publicState();
-  send("terminal:data", { sessionId: id, data: `\r\n\x1b[38;5;75m[Starting ${session.agent} in ${session.repoPath}]\x1b[0m\r\n` });
-  Object.assign(session, terminals.start(session));
+  startStoredSession(session);
   persist();
   return publicState();
 });
@@ -158,14 +211,53 @@ ipcMain.handle("deck:send-input", (_event, { sessionIds, data }) => {
 ipcMain.handle("deck:save-workspace", (_event, { name, sessionIds }) => {
   const validIds = (Array.isArray(sessionIds) ? sessionIds : []).filter((id) => sessionFor(id) && !sessionFor(id).archived);
   if (!name?.trim() || validIds.length === 0) return publicState();
-  const existing = state.workspaces.find((workspace) => workspace.name.toLowerCase() === name.trim().toLowerCase());
-  if (existing) { existing.sessionIds = validIds; existing.updatedAt = Date.now(); }
-  else state.workspaces.push({ id: crypto.randomUUID(), name: name.trim(), sessionIds: validIds, createdAt: Date.now() });
+  upsertWorkspace(state.workspaces, {
+    id: crypto.randomUUID(),
+    name,
+    sessionIds: validIds,
+    launchSpecs: validIds.map((id) => launchSpecFor(sessionFor(id))),
+    kind: "launch-group",
+  });
   persist();
   return publicState();
 });
 ipcMain.handle("deck:open-workspace", (_event, id) => {
   const workspace = state.workspaces.find((item) => item.id === id);
-  return { state: publicState(), sessionIds: workspace?.sessionIds || [] };
+  if (!workspace) return { state: publicState(), sessionIds: [], started: 0, recreated: 0, unavailable: [] };
+
+  const legacySpecs = (workspace.sessionIds || []).map((sessionId) => sessionFor(sessionId)).filter(Boolean).map(launchSpecFor);
+  const launchSpecs = (Array.isArray(workspace.launchSpecs) && workspace.launchSpecs.length ? workspace.launchSpecs : legacySpecs)
+    .map((spec) => ({ ...spec }));
+  const sessionIds = [];
+  const unavailable = [];
+  let started = 0;
+  let recreated = 0;
+
+  for (const spec of launchSpecs) {
+    if (!spec.repoPath || !fs.existsSync(spec.repoPath)) {
+      unavailable.push(spec.repoPath || spec.name || "Unknown session");
+      continue;
+    }
+    let session = sessionFor(spec.sessionId);
+    if (!session || session.archived) {
+      session = createSessionFromSpec(spec);
+      recreated += 1;
+      started += 1;
+    } else if (!terminals.isRunning(session.id)) {
+      startStoredSession(session);
+      started += 1;
+    }
+    spec.sessionId = session.id;
+    session.launchGroupId = workspace.id;
+    session.launchGroupName = workspace.name;
+    sessionIds.push(session.id);
+  }
+
+  workspace.sessionIds = sessionIds;
+  workspace.launchSpecs = launchSpecs;
+  workspace.kind = "launch-group";
+  workspace.updatedAt = Date.now();
+  persist();
+  return { state: publicState(), sessionIds, started, recreated, unavailable, workspaceName: workspace.name };
 });
 ipcMain.handle("deck:delete-workspace", (_event, id) => { state.workspaces = state.workspaces.filter((workspace) => workspace.id !== id); persist(); return publicState(); });

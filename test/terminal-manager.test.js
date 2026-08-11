@@ -44,3 +44,18 @@ test("sessions establish a readable terminal size before starting an agent", asy
   await exit;
   assert.match(output.join(""), /36\s+120/);
 });
+
+test("raw arrow-key escape sequences reach the pseudo-terminal unchanged", async () => {
+  const output = [];
+  let exited;
+  const manager = new TerminalManager(
+    (_sessionId, data) => output.push(data),
+    () => { exited?.(); },
+  );
+  const exit = new Promise((resolve) => { exited = resolve; });
+  manager.start({ id: "arrow-key", repoPath: os.tmpdir(), agent: "shell", command: "od -An -tx1 -N3" });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(manager.input("arrow-key", "\x1b[A\r"), true);
+  await exit;
+  assert.match(output.join(""), /1b\s+5b\s+41/i);
+});
