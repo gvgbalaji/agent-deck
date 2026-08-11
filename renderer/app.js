@@ -59,8 +59,8 @@ function render() {
   </label>`).join("") || `<div class="empty-repos">No Git repos found yet.</div>`;
   const workspaceRows = state.workspaces.map((workspace) => {
     const count = workspace.launchSpecs?.length || workspace.sessionIds.length;
-    return `<div class="workspace-row"><button data-action="open-workspace" data-id="${workspace.id}" title="Relaunch ${escapeHtml(workspace.name)}"><span>▶</span>${escapeHtml(workspace.name)}<small>${count}</small></button><button class="workspace-delete" data-action="delete-workspace" data-id="${workspace.id}" title="Delete saved launch">×</button></div>`;
-  }).join("") || `<div class="empty-workspaces">Named launches appear here for relaunching.</div>`;
+    return `<div class="workspace-row"><button data-action="open-workspace" data-id="${workspace.id}" title="Resume ${escapeHtml(workspace.name)}"><span>▶</span>${escapeHtml(workspace.name)}<small>${count}</small></button><button class="workspace-delete" data-action="delete-workspace" data-id="${workspace.id}" title="Delete saved launch">×</button></div>`;
+  }).join("") || `<div class="empty-workspaces">Named launches appear here for resuming.</div>`;
   app.innerHTML = `<main class="shell ${state.sidebarCollapsed ? "sidebar-collapsed" : ""}">
     <aside class="sidebar">
       <section class="brand"><div class="brand-logo">◇</div><div><strong>Agent Deck</strong><span>mission control for CLI agents</span></div><button class="sidebar-collapse-button" data-action="toggle-sidebar" title="Collapse sidebar (Ctrl+1)" aria-label="Collapse sidebar">‹</button></section>
@@ -77,7 +77,7 @@ function render() {
       <section class="launch-strip ${state.selectedRepos.size ? "ready" : ""}">
         <div class="launch-summary"><span class="selection-count">${state.selectedRepos.size}</span><span>repositories selected</span></div>
         <label>Agent <select id="agent-select"><option value="codex">Codex</option><option value="claude">Claude</option><option value="shell">Shell</option></select></label>
-        <label class="session-name-field">Session name <input id="session-name-input" placeholder="optional — save for relaunch" /></label>
+        <label class="session-name-field">Session name <input id="session-name-input" placeholder="optional — save and resume later" /></label>
         <label class="command-field">Custom command <input id="command-input" placeholder="optional — defaults to selected agent" /></label>
         <button class="launch-button" data-action="launch">Launch ${state.selectedRepos.size || ""}</button>
       </section>
@@ -173,11 +173,13 @@ async function openWorkspace(id) {
   state.focusedSession = sessionIds[0] || null;
   const launchName = response.workspaceName || workspace?.name || "Saved launch";
   if (!sessionIds.length) {
-    state.deliveryMessage = `Could not relaunch “${launchName}”. Its repositories are unavailable.`;
+    state.deliveryMessage = `Could not resume “${launchName}”. Its repositories are unavailable.`;
   } else if (response.started) {
     const recreated = response.recreated ? `; ${response.recreated} session${response.recreated === 1 ? "" : "s"} recreated` : "";
+    const resumed = response.resumed ? `${response.resumed} conversation${response.resumed === 1 ? "" : "s"} resumed` : "";
+    const fresh = response.startedFresh ? `${response.startedFresh} session${response.startedFresh === 1 ? "" : "s"} started fresh` : "";
     const unavailable = response.unavailable?.length ? `; ${response.unavailable.length} unavailable` : "";
-    state.deliveryMessage = `Relaunched “${launchName}”: ${response.started} session${response.started === 1 ? "" : "s"} started${recreated}${unavailable}.`;
+    state.deliveryMessage = `Opened “${launchName}”: ${[resumed, fresh].filter(Boolean).join("; ")}${recreated}${unavailable}.`;
   } else {
     state.deliveryMessage = `Opened “${launchName}”: ${sessionIds.length} session${sessionIds.length === 1 ? "" : "s"} already live.`;
   }

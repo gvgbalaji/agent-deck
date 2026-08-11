@@ -2,7 +2,7 @@
 
 A local desktop cockpit for working across many Git repositories with interactive Codex or Claude CLI sessions.
 
-It gives every repository its own named terminal, supports live keystroke broadcasting, and saves named launch configurations for reliable relaunching. Sessions launch through Linux `script`, which supplies a pseudo-terminal so interactive agent CLIs behave as terminals rather than as one-shot subprocesses.
+It gives every repository its own named terminal, supports live keystroke broadcasting, and saves named Codex or Claude conversations for later resumption. Sessions launch through Linux `script`, which supplies a pseudo-terminal so interactive agent CLIs behave as terminals rather than as one-shot subprocesses.
 
 ## Run it
 
@@ -18,9 +18,11 @@ The first scan automatically finds Git repositories directly under `/home/gv/pro
 
 1. Select one or more repositories.
 2. Pick Codex, Claude, or a normal shell, optionally enter a session name, and click **Launch agents**.
-3. A named launch is automatically stored under **Saved launches**, including its repositories, agent type, custom command, and terminal names. This works for both single- and multi-repository launches.
-4. Click a saved launch later to start its stopped sessions. If its old session records were archived, Agent Deck recreates them from the saved launch configuration.
+3. A named launch is automatically stored under **Saved launches**, including its repositories, agent type, custom command, and conversation names. This works for both single- and multi-repository launches. Multi-repository conversations receive a repository suffix so every name is unique.
+4. Click a saved launch later to continue each conversation from where you left it. Agent Deck uses `codex resume '<name>'` for Codex and `claude --resume '<name>'` for Claude; no Codex or Claude conversation ID is stored or used.
 5. You can also use the `+` beside **Saved launches** to save the currently visible terminals as a relaunchable set.
+
+Claude receives its name through `--name` when first launched. Codex currently exposes naming inside its interactive UI, so Agent Deck automatically runs Codex's supported `/rename <name>` command as soon as the new terminal is ready. Saved launches created by an older Agent Deck build are started once with a real CLI name, then become resumable on later opens.
 
 ## Keyboard and window controls
 

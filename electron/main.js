@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { readState, writeState, upsertWorkspace } = require("./store");
-const { TerminalManager } = require("./terminal-manager");
+const { TerminalManager, normalizeSessionName } = require("./terminal-manager");
 
 let mainWindow;
 let state;
@@ -68,16 +68,23 @@ function launchSpecFor(session) {
     agent: session.agent,
     command: session.command || "",
     name: session.name,
+    resumeName: session.resumeName || "",
   };
 }
 
-function startStoredSession(session) {
-  send("terminal:data", { sessionId: session.id, data: `\r\n\x1b[38;5;75m[Starting ${session.agent} in ${session.repoPath}]\x1b[0m\r\n` });
-  Object.assign(session, terminals.start(session));
+function canResume(session) {
+  return ["codex", "claude"].includes(session.agent) && Boolean(normalizeSessionName(session.resumeName));
+}
+
+function startStoredSession(session, { resume = false } = {}) {
+  const shouldResume = resume && canResume(session);
+  const action = shouldResume ? `Resuming ${session.agent} session “${session.resumeName}”` : `Starting ${session.agent}`;
+  send("terminal:data", { sessionId: session.id, data: `\r\n\x1b[38;5;75m[${action} in ${session.repoPath}]\x1b[0m\r\n` });
+  Object.assign(session, terminals.start(session, { resume: shouldResume }));
   return session;
 }
 
-function createSessionFromSpec(spec) {
+function createSessionFromSpec(spec, { resume = false } = {}) {
   const agent = ["codex", "claude", "shell"].includes(spec.agent) ? spec.agent : "codex";
   const session = {
     id: crypto.randomUUID(),
@@ -85,12 +92,13 @@ function createSessionFromSpec(spec) {
     agent,
     command: typeof spec.command === "string" ? spec.command : "",
     name: typeof spec.name === "string" && spec.name.trim() ? spec.name.trim() : `${repoName(spec.repoPath)} · ${agent}`,
+    resumeName: normalizeSessionName(spec.resumeName),
     status: "stopped",
     createdAt: Date.now(),
     archived: false,
   };
   state.sessions.push(session);
-  return startStoredSession(session);
+  return startStoredSession(session, { resume });
 }
 
 function createWindow() {
@@ -148,14 +156,16 @@ ipcMain.handle("deck:create-sessions", (_event, input) => {
   const repoPaths = Array.isArray(input.repoPaths) ? input.repoPaths : [];
   const validRepoPaths = repoPaths.filter((repoPath) => fs.existsSync(repoPath));
   const agent = ["codex", "claude", "shell"].includes(input.agent) ? input.agent : "codex";
-  const requestedName = typeof input.name === "string" ? input.name.trim() : "";
+  const requestedName = normalizeSessionName(input.name);
   const hasMultipleSessions = validRepoPaths.length > 1;
   const created = validRepoPaths.map((repoPath) => {
+    const sessionName = requestedName
+      ? hasMultipleSessions ? `${requestedName} · ${repoName(repoPath)}` : requestedName
+      : `${repoName(repoPath)} · ${agent}`;
     const session = {
       id: crypto.randomUUID(), repoPath, agent, command: input.command?.trim() || "",
-      name: requestedName
-        ? hasMultipleSessions ? `${requestedName} · ${repoName(repoPath)}` : requestedName
-        : `${repoName(repoPath)} · ${agent}`,
+      name: sessionName,
+      resumeName: requestedName && ["codex", "claude"].includes(agent) ? sessionName : "",
       status: "stopped", createdAt: Date.now(), archived: false,
     };
     state.sessions.push(session);
@@ -186,7 +196,7 @@ ipcMain.handle("deck:create-sessions", (_event, input) => {
 ipcMain.handle("deck:start-session", (_event, id) => {
   const session = sessionFor(id);
   if (!session) return publicState();
-  startStoredSession(session);
+  startStoredSession(session, { resume: canResume(session) });
   persist();
   return publicState();
 });
@@ -232,20 +242,34 @@ ipcMain.handle("deck:open-workspace", (_event, id) => {
   const unavailable = [];
   let started = 0;
   let recreated = 0;
+  let resumed = 0;
+  let startedFresh = 0;
 
   for (const spec of launchSpecs) {
     if (!spec.repoPath || !fs.existsSync(spec.repoPath)) {
       unavailable.push(spec.repoPath || spec.name || "Unknown session");
       continue;
     }
+    const storedResumeName = normalizeSessionName(spec.resumeName);
+    // Launch groups saved before name-based resume support did not pass their
+    // display name to the CLI. Give their next fresh launch a real CLI name;
+    // subsequent opens can then resume it by that name.
+    const resumeName = storedResumeName || (["codex", "claude"].includes(spec.agent) ? normalizeSessionName(spec.name) : "");
+    const shouldResume = Boolean(storedResumeName);
+    spec.resumeName = resumeName;
     let session = sessionFor(spec.sessionId);
     if (!session || session.archived) {
-      session = createSessionFromSpec(spec);
+      session = createSessionFromSpec(spec, { resume: shouldResume });
       recreated += 1;
       started += 1;
+      if (shouldResume) resumed += 1;
+      else startedFresh += 1;
     } else if (!terminals.isRunning(session.id)) {
-      startStoredSession(session);
+      session.resumeName = resumeName;
+      startStoredSession(session, { resume: shouldResume });
       started += 1;
+      if (shouldResume) resumed += 1;
+      else startedFresh += 1;
     }
     spec.sessionId = session.id;
     session.launchGroupId = workspace.id;
@@ -258,6 +282,6 @@ ipcMain.handle("deck:open-workspace", (_event, id) => {
   workspace.kind = "launch-group";
   workspace.updatedAt = Date.now();
   persist();
-  return { state: publicState(), sessionIds, started, recreated, unavailable, workspaceName: workspace.name };
+  return { state: publicState(), sessionIds, started, recreated, resumed, startedFresh, unavailable, workspaceName: workspace.name };
 });
 ipcMain.handle("deck:delete-workspace", (_event, id) => { state.workspaces = state.workspaces.filter((workspace) => workspace.id !== id); persist(); return publicState(); });

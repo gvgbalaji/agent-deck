@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const os = require("node:os");
 const test = require("node:test");
-const { TerminalManager } = require("../electron/terminal-manager");
+const { TerminalManager, shellQuote } = require("../electron/terminal-manager");
 
 test("a pseudo-terminal accepts input after launch, as broadcast sessions do", async () => {
   const output = [];
@@ -58,4 +58,24 @@ test("raw arrow-key escape sequences reach the pseudo-terminal unchanged", async
   assert.equal(manager.input("arrow-key", "\x1b[A\r"), true);
   await exit;
   assert.match(output.join(""), /1b\s+5b\s+41/i);
+});
+
+test("a new named Codex terminal receives the supported inline rename command", async () => {
+  const output = [];
+  let exited;
+  const manager = new TerminalManager(
+    (_sessionId, data) => output.push(data),
+    () => { exited?.(); },
+  );
+  const fakeCodex = "printf 'OpenAI Codex\\nTip: ready\\n'; IFS= read -r value; printf 'received:%s\\n' \"$value\"";
+  const exit = new Promise((resolve) => { exited = resolve; });
+  manager.start({
+    id: "codex-rename",
+    repoPath: os.tmpdir(),
+    agent: "codex",
+    command: `sh -c ${shellQuote(fakeCodex)}`,
+    resumeName: "Release prep",
+  });
+  await exit;
+  assert.match(output.join(""), /received:\/rename Release prep/);
 });
